@@ -1,0 +1,788 @@
+#!/usr/bin/env bash
+# Expose a Docker Sandbox (sbx) T3 Code server to mobile devices via SSH + Tailscale Serve.
+#
+# Runs on the host (macOS/Linux). Keeps the sandbox egress policy untouched and
+# keeps T3 Code bound to 127.0.0.1 inside the sandbox by bridging:
+#
+#   Phone (Tailnet) -> Tailscale Serve (HTTPS :<https-port>)
+#     -> Host 127.0.0.1:<local-port>
+#     -> SSH -L -> Sandbox 127.0.0.1:<remote-port> (t3 serve)
+#
+# Usage:
+#   sbx-t3-remote start <sandbox> [options]
+#   sbx-t3-remote pair  <sandbox> [options]
+#   sbx-t3-remote stop  [--https-port <port>] [--force]
+#   sbx-t3-remote status
+#
+# Options:
+#   --https-port <port>   Tailscale Serve HTTPS port on the host (default: 8443)
+#   --local-port <port>   Host loopback port for SSH forwarding (default: 13773)
+#   --remote-port <port>  T3 Code port inside the sandbox (default: 3773)
+#   --pair                Mint and display a pairing link/QR once the tunnel is up
+#   --scope <scope>       Pairing authorization scope (repeatable; passed to t3 auth pairing create)
+#   --start-server        Start a detached t3 serve inside the sandbox if port is closed
+#   --force               On start: replace an existing Serve route (restored on exit if simple proxy).
+#                         On stop: remove the Serve route even without a state file.
+#   --caffeinate          Keep macOS awake while the tunnel runs (caffeinate -di)
+#   --label <name>        Label for the pairing token (default: phone)
+#   --ttl <duration>      TTL for the pairing token (default: 10m)
+#   -h, --help            Show this help message
+
+set -euo pipefail
+
+DEFAULT_HTTPS_PORT=8443
+DEFAULT_LOCAL_PORT=13773
+DEFAULT_REMOTE_PORT=3773
+DEFAULT_PAIR_LABEL="phone"
+DEFAULT_PAIR_TTL="10m"
+MAX_RECONNECTS=20
+MAX_BACKOFF_SECONDS=30
+
+TAILSCALE_BIN=""
+SSH_PID=""
+ACTIVE_STATE_FILE=""
+SERVE_CONFIGURED=0
+ROUTE_OWNED=0
+PREV_PROXY=""
+STOPPING=0
+CLEANED_UP=0
+
+# Print CLI usage instructions.
+usage() {
+  cat <<'EOF'
+Usage:
+  sbx-t3-remote start <sandbox> [--https-port 8443] [--local-port 13773] [--remote-port 3773] [--pair] [--scope <scope>...] [--start-server] [--force] [--caffeinate] [--label phone] [--ttl 10m]
+  sbx-t3-remote pair  <sandbox> [--https-port 8443] [--scope <scope>...] [--label phone] [--ttl 10m]
+  sbx-t3-remote stop  [--https-port 8443] [--force]
+  sbx-t3-remote status
+
+Examples:
+  sbx-t3-remote start my-sandbox --pair --caffeinate
+  sbx-t3-remote start my-sandbox --pair --scope orchestration:read --scope orchestration:operate
+  sbx-t3-remote start second-sandbox --https-port 8444 --local-port 13774 --pair
+  sbx-t3-remote pair  my-sandbox --https-port 8443 --label iphone
+  sbx-t3-remote stop  --https-port 8443
+EOF
+}
+
+# Print an error message to stderr and exit non-zero.
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+# Validate that a value is a TCP port in the range 1..65535.
+validate_port() {
+  local name="$1"
+  local value="$2"
+  case "$value" in
+    ""|*[!0-9]*)
+      die "${name} must be a numeric port (got '${value}')"
+      ;;
+  esac
+  if [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
+    die "${name} must be between 1 and 65535 (got '${value}')"
+  fi
+}
+
+# Return the per-port state file path under TMPDIR or /tmp.
+state_file_path() {
+  local https_port="$1"
+  local base_dir="${TMPDIR:-/tmp}"
+  base_dir="${base_dir%/}"
+  printf '%s/sbx-t3-remote-%s.state' "$base_dir" "$https_port"
+}
+
+# Persist active tunnel metadata into the per-port state file without mutating caller umask.
+write_state_file() {
+  local file="$1"
+  local start_pid="$2"
+  local ssh_pid="$3"
+  local ssh_match="$4"
+  local local_port="$5"
+  local route_owned="$6"
+  local prev_proxy="$7"
+  (
+    umask 077
+    printf 'START_PID=%s\nSSH_PID=%s\nSSH_MATCH=%s\nLOCAL_PORT=%s\nROUTE_OWNED=%s\nPREV_PROXY=%s\n' \
+      "$start_pid" "$ssh_pid" "$ssh_match" "$local_port" "$route_owned" "$prev_proxy" > "$file"
+  )
+}
+
+# Read a single key=value entry from a state file without sourcing it.
+read_state_var() {
+  local file="$1"
+  local key="$2"
+  [ -f "$file" ] || return 0
+  sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
+# Check whether a PID is alive and its command line contains an expected substring.
+pid_matches_command() {
+  local pid="$1"
+  local substr="$2"
+  [ -n "$pid" ] || return 1
+  [ -n "$substr" ] || return 1
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  grep -Fq "$substr" <<< "$(ps -p "$pid" -o command= 2>/dev/null)"
+}
+
+# Terminate a PID gracefully if its command line matches the expected process.
+stop_matching_pid() {
+  local pid="$1"
+  local substr="$2"
+  if ! pid_matches_command "$pid" "$substr"; then
+    return 0
+  fi
+  kill -TERM "$pid" >/dev/null 2>&1 || true
+  local attempt=0
+  while [ "$attempt" -lt 20 ]; do
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  if pid_matches_command "$pid" "$substr"; then
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+  fi
+}
+
+# Resolve the tailscale CLI path on macOS or Linux.
+resolve_tailscale_bin() {
+  if command -v tailscale >/dev/null 2>&1; then
+    TAILSCALE_BIN="$(command -v tailscale)"
+    return
+  fi
+  if [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
+    TAILSCALE_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    return
+  fi
+  die "tailscale CLI not found in PATH or /Applications/Tailscale.app"
+}
+
+# Resolve this host's Tailscale MagicDNS hostname.
+resolve_tailscale_host() {
+  local status_json
+  local dns_name=""
+  status_json="$("$TAILSCALE_BIN" status --json 2>/dev/null)" || die "failed to query Tailscale status; ensure Tailscale is running"
+
+  if command -v python3 >/dev/null 2>&1; then
+    dns_name="$(printf '%s' "$status_json" | python3 -c 'import json, sys; print((json.load(sys.stdin).get("Self", {}).get("DNSName") or "").rstrip("."))')"
+  elif command -v jq >/dev/null 2>&1; then
+    dns_name="$(printf '%s' "$status_json" | jq -r '.Self.DNSName // empty' | sed 's/\.$//')"
+  else
+    die "python3 or jq is required to parse tailscale status --json"
+  fi
+
+  if [ -z "$dns_name" ]; then
+    die "Tailscale MagicDNS hostname is empty; enable MagicDNS and HTTPS Certificates in your Tailscale admin console"
+  fi
+
+  printf '%s' "$dns_name"
+}
+
+# Check whether Tailscale Serve already has a route configured on the target HTTPS port.
+tailscale_port_in_use() {
+  local https_port="$1"
+  local ts_host="$2"
+  local status_json=""
+
+  if status_json="$("$TAILSCALE_BIN" serve status --json 2>/dev/null)"; then
+    if command -v python3 >/dev/null 2>&1; then
+      if printf '%s' "$status_json" | python3 -c '
+import json, sys
+port = sys.argv[1]
+data = json.load(sys.stdin) or {}
+tcp = data.get("TCP") or {}
+web = data.get("Web") or {}
+in_tcp = port in tcp
+in_web = any(k.endswith(":" + port) for k in web.keys())
+sys.exit(0 if (in_tcp or in_web) else 1)
+' "$https_port"; then
+        return 0
+      fi
+      return 1
+    elif command -v jq >/dev/null 2>&1; then
+      if printf '%s' "$status_json" | jq -e --arg p "$https_port" '((.TCP // {}) | has($p)) or (((.Web // {}) | keys | map(endswith(":" + $p)) | any))' >/dev/null 2>&1; then
+        return 0
+      fi
+      return 1
+    fi
+  fi
+
+  local status_text=""
+  status_text="$("$TAILSCALE_BIN" serve status 2>/dev/null || true)"
+  if [ "$https_port" = "443" ]; then
+    grep -Eq "https://${ts_host}(/|[:space:]|$)" <<< "$status_text"
+    return $?
+  fi
+  grep -Fq "https://${ts_host}:${https_port}" <<< "$status_text"
+}
+
+# Extract a simple root Proxy target for an existing Tailscale Serve HTTPS port, if present.
+tailscale_existing_proxy() {
+  local https_port="$1"
+  local status_json=""
+  status_json="$("$TAILSCALE_BIN" serve status --json 2>/dev/null)" || return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$status_json" | python3 -c '
+import json, sys
+port = sys.argv[1]
+data = json.load(sys.stdin) or {}
+web = data.get("Web") or {}
+for key, cfg in web.items():
+    if key.endswith(":" + port):
+        handlers = (cfg or {}).get("Handlers") or {}
+        if list(handlers.keys()) == ["/"]:
+            proxy = (handlers.get("/") or {}).get("Proxy") or ""
+            if proxy:
+                print(proxy)
+                break
+' "$https_port"
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$status_json" | jq -r --arg p "$https_port" '
+      (.Web // {}) | to_entries[] | select(.key | endswith(":" + $p))
+      | (.value.Handlers // {}) | select((keys | length) == 1 and has("/"))
+      | .["/"].Proxy // empty
+    ' | head -n 1
+  fi
+}
+
+# Restore or remove a Tailscale Serve route according to ownership metadata.
+release_serve_route() {
+  local https_port="$1"
+  local route_owned="$2"
+  local prev_proxy="$3"
+
+  if [ -z "$TAILSCALE_BIN" ]; then
+    return 0
+  fi
+
+  if [ "$route_owned" = "1" ]; then
+    printf '\nRemoving Tailscale Serve route on HTTPS :%s...\n' "$https_port"
+    "$TAILSCALE_BIN" serve --https="$https_port" off >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if [ -n "$prev_proxy" ]; then
+    printf '\nRestoring previous Tailscale Serve route on HTTPS :%s -> %s...\n' "$https_port" "$prev_proxy"
+    "$TAILSCALE_BIN" serve --bg --https="$https_port" "$prev_proxy" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  printf '\nKeeping Tailscale Serve route on HTTPS :%s untouched (replaced with --force and no simple previous proxy to restore); run "sbx-t3-remote stop --https-port %s --force" to remove it.\n' "$https_port" "$https_port" >&2
+}
+
+# Convert a sandbox name into its SSH target host (appending .sbx when bare).
+resolve_ssh_host() {
+  local raw="$1"
+  case "$raw" in
+    *.*|*@*)
+      printf '%s' "$raw"
+      ;;
+    *)
+      printf '%s.sbx' "$raw"
+      ;;
+  esac
+}
+
+# Check whether a local loopback port on the host is accepting TCP connections.
+local_port_open() {
+  local port="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(1.0); rc = s.connect_ex(("127.0.0.1", int(sys.argv[1]))); s.close(); sys.exit(rc)' "$port" >/dev/null 2>&1
+    return $?
+  fi
+  (exec 3<>"/dev/tcp/127.0.0.1/${port}") >/dev/null 2>&1
+}
+
+# Format the Tailscale HTTPS base URL, omitting the default port 443.
+format_base_url() {
+  local ts_host="$1"
+  local https_port="$2"
+  if [ "$https_port" = "443" ]; then
+    printf 'https://%s' "$ts_host"
+    return
+  fi
+  printf 'https://%s:%s' "$ts_host" "$https_port"
+}
+
+# Verify t3 serve is listening inside the sandbox; optionally start it if --start-server is set.
+ensure_remote_t3_serve() {
+  local ssh_host="$1"
+  local remote_port="$2"
+  local allow_start="$3"
+  local remote_script
+
+  if [ "$allow_start" -eq 0 ]; then
+    remote_script="if (exec 3<>/dev/tcp/127.0.0.1/${remote_port}) 2>/dev/null; then exit 0; fi
+echo 't3 serve is not listening on 127.0.0.1:${remote_port}; open the sandbox in T3 Desktop first or pass --start-server' >&2
+exit 1"
+  else
+    remote_script="if (exec 3<>/dev/tcp/127.0.0.1/${remote_port}) 2>/dev/null; then exit 0; fi
+command -v t3 >/dev/null 2>&1 || { echo 't3 CLI not found inside sandbox' >&2; exit 1; }
+nohup t3 serve --host 127.0.0.1 --port ${remote_port} --base-dir \"\$HOME/.t3\" >/tmp/t3-serve.log 2>&1 </dev/null &
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if (exec 3<>/dev/tcp/127.0.0.1/${remote_port}) 2>/dev/null; then
+    exit 0
+  fi
+  sleep 1
+done
+echo 't3 serve did not become ready on 127.0.0.1:${remote_port}; check /tmp/t3-serve.log inside sandbox' >&2
+exit 1"
+  fi
+
+  ssh -o ConnectTimeout=10 "$ssh_host" "bash -lc $(printf '%q' "$remote_script")"
+}
+
+# Mint a one-time pairing link inside the sandbox for the Tailscale HTTPS URL.
+mint_pairing_link() {
+  local ssh_host="$1"
+  local base_url="$2"
+  local label="$3"
+  local ttl="$4"
+  shift 4
+
+  local scope_args=""
+  local scope
+  for scope in "$@"; do
+    scope_args="${scope_args} --scope $(printf '%q' "$scope")"
+  done
+
+  local remote_cmd
+  local output
+  local pair_url
+
+  remote_cmd="t3 auth pairing create --base-dir \"\$HOME/.t3\" --base-url $(printf '%q' "$base_url") --label $(printf '%q' "$label") --ttl $(printf '%q' "$ttl")${scope_args}"
+  output="$(ssh -o ConnectTimeout=10 "$ssh_host" "bash -lc $(printf '%q' "$remote_cmd")")"
+
+  printf '\n%s\n' "$output"
+
+  pair_url="$(printf '%s\n' "$output" | grep -Eo 'https?://[^[:space:]]+/pair#token=[^[:space:]]+' | head -n 1 || true)"
+  if [ -n "$pair_url" ] && command -v qrencode >/dev/null 2>&1; then
+    printf '\n'
+    qrencode -t ANSIUTF8 "$pair_url"
+  fi
+
+  printf '\nMobile tip: open the link above on your phone (with Tailscale active), or paste the full /pair#token=... URL into the Host field of the T3 Code mobile app.\n'
+}
+
+# Tear down the SSH tunnel, state file, and Tailscale Serve route on exit.
+cleanup() {
+  local https_port="$1"
+  if [ "$CLEANED_UP" -eq 1 ]; then
+    return
+  fi
+  CLEANED_UP=1
+  STOPPING=1
+
+  if [ -n "$SSH_PID" ] && kill -0 "$SSH_PID" >/dev/null 2>&1; then
+    kill "$SSH_PID" >/dev/null 2>&1 || true
+    wait "$SSH_PID" >/dev/null 2>&1 || true
+  fi
+
+  if [ "$SERVE_CONFIGURED" -eq 1 ]; then
+    release_serve_route "$https_port" "$ROUTE_OWNED" "$PREV_PROXY"
+  fi
+
+  if [ -n "$ACTIVE_STATE_FILE" ]; then
+    rm -f "$ACTIVE_STATE_FILE"
+  fi
+}
+
+# Handle INT/TERM so wait returns and the EXIT cleanup trap runs promptly.
+handle_signal() {
+  STOPPING=1
+  if [ -n "$SSH_PID" ] && kill -0 "$SSH_PID" >/dev/null 2>&1; then
+    kill "$SSH_PID" >/dev/null 2>&1 || true
+  fi
+}
+
+# Run the start subcommand: verify t3 serve, configure Tailscale Serve, and maintain SSH -L.
+cmd_start() {
+  if [ $# -lt 1 ]; then
+    die "start requires <sandbox>"
+  fi
+
+  local sandbox="$1"
+  shift
+
+  local https_port="$DEFAULT_HTTPS_PORT"
+  local local_port="$DEFAULT_LOCAL_PORT"
+  local remote_port="$DEFAULT_REMOTE_PORT"
+  local pair_label="$DEFAULT_PAIR_LABEL"
+  local pair_ttl="$DEFAULT_PAIR_TTL"
+  local do_pair=0
+  local do_start_server=0
+  local do_force=0
+  local do_caffeinate=0
+  local pair_scopes=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --https-port)
+        [ $# -ge 2 ] || die "--https-port requires a value"
+        https_port="$2"
+        shift 2
+        ;;
+      --local-port)
+        [ $# -ge 2 ] || die "--local-port requires a value"
+        local_port="$2"
+        shift 2
+        ;;
+      --remote-port)
+        [ $# -ge 2 ] || die "--remote-port requires a value"
+        remote_port="$2"
+        shift 2
+        ;;
+      --label)
+        [ $# -ge 2 ] || die "--label requires a value"
+        pair_label="$2"
+        shift 2
+        ;;
+      --ttl)
+        [ $# -ge 2 ] || die "--ttl requires a value"
+        pair_ttl="$2"
+        shift 2
+        ;;
+      --scope)
+        [ $# -ge 2 ] || die "--scope requires a value"
+        pair_scopes[${#pair_scopes[@]}]="$2"
+        shift 2
+        ;;
+      --pair)
+        do_pair=1
+        shift
+        ;;
+      --start-server)
+        do_start_server=1
+        shift
+        ;;
+      --force)
+        do_force=1
+        shift
+        ;;
+      --caffeinate)
+        do_caffeinate=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option for start: $1"
+        ;;
+    esac
+  done
+
+  validate_port "https-port" "$https_port"
+  validate_port "local-port" "$local_port"
+  validate_port "remote-port" "$remote_port"
+
+  local state_file
+  state_file="$(state_file_path "$https_port")"
+  if [ -f "$state_file" ]; then
+    local existing_start_pid
+    local existing_ssh_pid
+    local existing_ssh_match
+    existing_start_pid="$(read_state_var "$state_file" "START_PID")"
+    existing_ssh_pid="$(read_state_var "$state_file" "SSH_PID")"
+    existing_ssh_match="$(read_state_var "$state_file" "SSH_MATCH")"
+    if pid_matches_command "$existing_start_pid" "sbx-t3-remote" || pid_matches_command "$existing_ssh_pid" "$existing_ssh_match"; then
+      die "an instance is already running for HTTPS :${https_port}; run 'sbx-t3-remote stop --https-port ${https_port}' first"
+    fi
+    rm -f "$state_file"
+  fi
+
+  resolve_tailscale_bin
+  local ts_host
+  ts_host="$(resolve_tailscale_host)"
+  local ssh_host
+  ssh_host="$(resolve_ssh_host "$sandbox")"
+  local base_url
+  base_url="$(format_base_url "$ts_host" "$https_port")"
+  local forward_spec="127.0.0.1:${local_port}:127.0.0.1:${remote_port}"
+
+  if local_port_open "$local_port"; then
+    die "host loopback port 127.0.0.1:${local_port} is already in use; pick another --local-port or run stop"
+  fi
+
+  if tailscale_port_in_use "$https_port" "$ts_host"; then
+    if [ "$do_force" -eq 0 ]; then
+      die "Tailscale Serve already has a route on HTTPS :${https_port}; pick another --https-port or pass --force"
+    fi
+    ROUTE_OWNED=0
+    PREV_PROXY="$(tailscale_existing_proxy "$https_port")"
+  else
+    ROUTE_OWNED=1
+    PREV_PROXY=""
+  fi
+
+  ACTIVE_STATE_FILE="$state_file"
+  trap 'handle_signal' INT TERM
+  trap 'cleanup "'"$https_port"'"' EXIT
+
+  if [ "$do_caffeinate" -eq 1 ]; then
+    if command -v caffeinate >/dev/null 2>&1; then
+      caffeinate -di -w "$$" &
+      printf 'Sleep prevention active (caffeinate -di).\n'
+    else
+      printf 'warning: caffeinate not found on this OS; continuing without sleep prevention.\n' >&2
+    fi
+  fi
+
+  printf 'Checking t3 serve inside %s (127.0.0.1:%s)...\n' "$ssh_host" "$remote_port"
+  ensure_remote_t3_serve "$ssh_host" "$remote_port" "$do_start_server"
+
+  printf 'Configuring Tailscale Serve: %s -> http://127.0.0.1:%s\n' "$base_url" "$local_port"
+  "$TAILSCALE_BIN" serve --bg --https="$https_port" "http://127.0.0.1:${local_port}"
+  SERVE_CONFIGURED=1
+
+  local paired_once=0
+  local connected_once=0
+  local consecutive_failures=0
+  local backoff=3
+
+  while [ "$STOPPING" -eq 0 ]; do
+    printf 'Opening SSH tunnel: 127.0.0.1:%s -> %s (127.0.0.1:%s)\n' "$local_port" "$ssh_host" "$remote_port"
+    ssh -N \
+      -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=15 \
+      -o ServerAliveCountMax=3 \
+      -o ConnectTimeout=10 \
+      -o TCPKeepAlive=yes \
+      -L "$forward_spec" \
+      "$ssh_host" &
+    SSH_PID=$!
+    write_state_file "$state_file" "$$" "$SSH_PID" "$forward_spec" "$local_port" "$ROUTE_OWNED" "$PREV_PROXY"
+
+    local ready=0
+    local attempt=0
+    while [ "$attempt" -lt 20 ] && [ "$STOPPING" -eq 0 ]; do
+      if ! kill -0 "$SSH_PID" >/dev/null 2>&1; then
+        break
+      fi
+      if local_port_open "$local_port"; then
+        ready=1
+        break
+      fi
+      attempt=$((attempt + 1))
+      sleep 0.5
+    done
+
+    if [ "$ready" -eq 1 ] && [ "$STOPPING" -eq 0 ]; then
+      connected_once=1
+      consecutive_failures=0
+      backoff=3
+      printf 'Ready: %s (Ctrl+C to stop and release Tailscale Serve route)\n' "$base_url"
+      if [ "$do_pair" -eq 1 ] && [ "$paired_once" -eq 0 ]; then
+        if [ "${#pair_scopes[@]}" -gt 0 ]; then
+          mint_pairing_link "$ssh_host" "$base_url" "$pair_label" "$pair_ttl" "${pair_scopes[@]}" || true
+        else
+          mint_pairing_link "$ssh_host" "$base_url" "$pair_label" "$pair_ttl" || true
+        fi
+        paired_once=1
+      fi
+    fi
+
+    wait "$SSH_PID" >/dev/null 2>&1 || true
+    SSH_PID=""
+
+    if [ "$STOPPING" -eq 1 ]; then
+      break
+    fi
+
+    if [ "$connected_once" -eq 0 ]; then
+      die "initial SSH tunnel to ${ssh_host} failed; verify 'ssh ${ssh_host} true' and port availability"
+    fi
+
+    consecutive_failures=$((consecutive_failures + 1))
+    if [ "$consecutive_failures" -gt "$MAX_RECONNECTS" ]; then
+      die "SSH tunnel failed ${MAX_RECONNECTS} times in a row; giving up"
+    fi
+
+    printf 'SSH tunnel disconnected; reconnecting in %ss (attempt %s/%s)...\n' "$backoff" "$consecutive_failures" "$MAX_RECONNECTS" >&2
+    sleep "$backoff"
+    if [ "$STOPPING" -eq 1 ]; then
+      break
+    fi
+
+    if [ $((backoff * 2)) -le "$MAX_BACKOFF_SECONDS" ]; then
+      backoff=$((backoff * 2))
+    else
+      backoff="$MAX_BACKOFF_SECONDS"
+    fi
+
+    ensure_remote_t3_serve "$ssh_host" "$remote_port" "$do_start_server" || true
+  done
+}
+
+# Run the pair subcommand: generate a pairing URL/QR for an already-exposed sandbox.
+cmd_pair() {
+  if [ $# -lt 1 ]; then
+    die "pair requires <sandbox>"
+  fi
+
+  local sandbox="$1"
+  shift
+
+  local https_port="$DEFAULT_HTTPS_PORT"
+  local pair_label="$DEFAULT_PAIR_LABEL"
+  local pair_ttl="$DEFAULT_PAIR_TTL"
+  local pair_scopes=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --https-port)
+        [ $# -ge 2 ] || die "--https-port requires a value"
+        https_port="$2"
+        shift 2
+        ;;
+      --label)
+        [ $# -ge 2 ] || die "--label requires a value"
+        pair_label="$2"
+        shift 2
+        ;;
+      --ttl)
+        [ $# -ge 2 ] || die "--ttl requires a value"
+        pair_ttl="$2"
+        shift 2
+        ;;
+      --scope)
+        [ $# -ge 2 ] || die "--scope requires a value"
+        pair_scopes[${#pair_scopes[@]}]="$2"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option for pair: $1"
+        ;;
+    esac
+  done
+
+  validate_port "https-port" "$https_port"
+  resolve_tailscale_bin
+  local ts_host
+  ts_host="$(resolve_tailscale_host)"
+  local ssh_host
+  ssh_host="$(resolve_ssh_host "$sandbox")"
+  local base_url
+  base_url="$(format_base_url "$ts_host" "$https_port")"
+
+  if [ "${#pair_scopes[@]}" -gt 0 ]; then
+    mint_pairing_link "$ssh_host" "$base_url" "$pair_label" "$pair_ttl" "${pair_scopes[@]}"
+  else
+    mint_pairing_link "$ssh_host" "$base_url" "$pair_label" "$pair_ttl"
+  fi
+}
+
+# Run the stop subcommand: terminate tracked tunnel processes and release owned Serve routes.
+cmd_stop() {
+  local https_port="$DEFAULT_HTTPS_PORT"
+  local do_force=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --https-port)
+        [ $# -ge 2 ] || die "--https-port requires a value"
+        https_port="$2"
+        shift 2
+        ;;
+      --force)
+        do_force=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option for stop: $1"
+        ;;
+    esac
+  done
+
+  validate_port "https-port" "$https_port"
+  resolve_tailscale_bin
+
+  local state_file
+  state_file="$(state_file_path "$https_port")"
+  if [ ! -f "$state_file" ]; then
+    if [ "$do_force" -eq 0 ]; then
+      die "no active sbx-t3-remote state found for HTTPS :${https_port}; pass --force to remove any Tailscale Serve route on that port anyway"
+    fi
+    "$TAILSCALE_BIN" serve --https="$https_port" off >/dev/null 2>&1 || true
+    printf 'Force-removed Tailscale Serve route on HTTPS :%s.\n' "$https_port"
+    return 0
+  fi
+
+  local start_pid
+  local ssh_pid
+  local ssh_match
+  local route_owned
+  local prev_proxy
+  start_pid="$(read_state_var "$state_file" "START_PID")"
+  ssh_pid="$(read_state_var "$state_file" "SSH_PID")"
+  ssh_match="$(read_state_var "$state_file" "SSH_MATCH")"
+  route_owned="$(read_state_var "$state_file" "ROUTE_OWNED")"
+  prev_proxy="$(read_state_var "$state_file" "PREV_PROXY")"
+
+  stop_matching_pid "$start_pid" "sbx-t3-remote"
+  stop_matching_pid "$ssh_pid" "$ssh_match"
+
+  if [ -f "$state_file" ]; then
+    if [ "$do_force" -eq 1 ]; then
+      "$TAILSCALE_BIN" serve --https="$https_port" off >/dev/null 2>&1 || true
+      printf 'Stopped tunnel and force-removed Tailscale Serve route on HTTPS :%s.\n' "$https_port"
+    else
+      release_serve_route "$https_port" "$route_owned" "$prev_proxy"
+    fi
+    rm -f "$state_file"
+  fi
+}
+
+# Run the status subcommand: show active Tailscale Serve routes.
+cmd_status() {
+  resolve_tailscale_bin
+  "$TAILSCALE_BIN" serve status
+}
+
+# Dispatch CLI subcommands.
+main() {
+  if [ $# -lt 1 ]; then
+    usage
+    exit 1
+  fi
+
+  local subcommand="$1"
+  shift
+
+  case "$subcommand" in
+    start)
+      cmd_start "$@"
+      ;;
+    pair)
+      cmd_pair "$@"
+      ;;
+    stop)
+      cmd_stop "$@"
+      ;;
+    status)
+      cmd_status "$@"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "unknown subcommand '${subcommand}' (expected: start, pair, stop, status)"
+      ;;
+  esac
+}
+
+main "$@"

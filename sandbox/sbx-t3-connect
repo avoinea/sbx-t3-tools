@@ -8,8 +8,23 @@
 # `disable` takes all of it back.
 set -euo pipefail
 
+# Resolve the directory of this script through any symlink, so the helpers are
+# found next to the real file rather than next to the link in /usr/local/bin.
 # shellcheck disable=SC1007
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+script_dir() {
+  local src=$0 dir
+  while [ -L "$src" ]; do
+    dir=$(CDPATH= cd -- "$(dirname -- "$src")" && pwd -P)
+    src=$(readlink "$src")
+    case "$src" in
+      /*) ;;
+      *) src="$dir/$src" ;;
+    esac
+  done
+  CDPATH= cd -- "$(dirname -- "$src")" && pwd -P
+}
+
+HERE=$(script_dir)
 BASE=${T3CODE_HOME:-$HOME/.t3}
 ENVFILE=${SBX_T3_ENVFILE:-/etc/sandbox-persistent.sh}
 ENV_LINE='export TUNNEL_TRANSPORT_PROTOCOL=http2'
@@ -61,7 +76,7 @@ find_t3() {
     command -v t3
     return
   fi
-  ls "$BASE"/runtime/versions/*/t3 2>/dev/null | sort -V | tail -1
+  ls "$BASE"/runtime/versions/*/t3 2>/dev/null | sort -V | tail -1 || true
 }
 
 process_count() {
@@ -113,8 +128,8 @@ server_env() {
 
 # Exit 0 when every runtime piece of the workaround is in place.
 healthy() {
-  [ "$(process_count "python3 .*dns-shim\.py")" -ge 1 ] || return 1
-  [ "$(process_count "python3 .*relay\.py")" -ge 1 ] || return 1
+  [ "$(process_count "^python3 .*dns-shim\.py$")" -ge 1 ] || return 1
+  [ "$(process_count "^python3 .*relay\.py$")" -ge 1 ] || return 1
   [ "$(rule_count)" -ge 3 ] || return 1
   [ "$(env_state)" = present ] || return 1
 }
@@ -128,8 +143,8 @@ legacy_note() {
 }
 
 print_state() {
-  printf 'dns-shim : %s process(es)\n' "$(process_count "python3 .*dns-shim\.py")"
-  printf 'relay    : %s process(es)\n' "$(process_count "python3 .*relay\.py")"
+  printf 'dns-shim : %s process(es)\n' "$(process_count "^python3 .*dns-shim\.py$")"
+  printf 'relay    : %s process(es)\n' "$(process_count "^python3 .*relay\.py$")"
   printf 'rules    : %s nat rule(s) on 7844/53\n' "$(rule_count)"
   printf 'env      : %s (%s)\n' "$(env_state)" "$(server_env)"
   printf 'wrapper  : %s\n' "$(wrapper_state)"
@@ -243,8 +258,8 @@ cmd_disable() {
   delete_rule -p udp --dport 53 -m owner ! --uid-owner 0 -j REDIRECT --to-ports 53
   delete_rule -p tcp --dport 53 -m owner ! --uid-owner 0 -j REDIRECT --to-ports 53
 
-  sudo -n pkill -f "python3 .*dns-shim\.py" 2>/dev/null || true
-  pkill -f "python3 .*relay\.py" 2>/dev/null || true
+  sudo -n pkill -f "^python3 .*dns-shim\.py$" 2>/dev/null || true
+  pkill -f "^python3 .*relay\.py$" 2>/dev/null || true
 
   restore_wrapper
   remove_env_line

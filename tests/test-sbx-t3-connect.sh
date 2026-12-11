@@ -199,6 +199,13 @@ check_contains "enable runs the setup" "setup" "$CALLS"
 check_contains "enable links the environment" "connect link --base-dir" "$CALLS"
 check_contains "enable tells you to restart T3" "restart T3 WITHOUT stopping the helpers" "${WORK_TMP}/out.txt"
 
+mkdir -p "${WORK_TMP}/bin"
+ln -sf "$TARGET" "${WORK_TMP}/bin/sbx-t3-connect"
+: > "$CALLS"
+status=$(run symlink "${WORK_TMP}/bin/sbx-t3-connect" enable --no-wait)
+check_exit "enable through a symlink exits 0" "$status" 0
+check_contains "enable through a symlink finds its helpers" "setup" "$CALLS"
+
 : > "$CALLS"
 printf '%s\n' 'export TUNNEL_TRANSPORT_PROTOCOL=http2' > "$SBX_T3_ENVFILE"
 enable_http2_wrapper
@@ -207,8 +214,8 @@ check_exit "disable exits 0" "$status" 0
 check_contains "disable unlinks the environment" "connect unlink --base-dir" "$CALLS"
 check_contains "disable warns that sessions drop" "any phone session using T3 Connect drops now" "${WORK_TMP}/out.txt"
 check_contains "disable deletes the 7844 rule" "iptables -t nat -C OUTPUT -p tcp --dport 7844" "$CALLS"
-check_contains "disable stops the dns shim" "pkill -f python3 .*dns-shim" "$CALLS"
-check_contains "disable stops the relay" "pkill -f python3 .*relay" "$CALLS"
+check_contains "disable stops the dns shim" "pkill -f ^python3 .*dns-shim" "$CALLS"
+check_contains "disable stops the relay" "pkill -f ^python3 .*relay" "$CALLS"
 if grep -qxF 'export TUNNEL_TRANSPORT_PROTOCOL=http2' "$SBX_T3_ENVFILE"; then
   fail "disable removes the http2 export" "$(cat "$SBX_T3_ENVFILE")"
 else

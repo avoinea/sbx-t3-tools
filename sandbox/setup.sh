@@ -5,21 +5,22 @@ set -eu
 # shellcheck disable=SC1007
 CONNECT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 BASE=${T3CODE_HOME:-$HOME/.t3}
-ENVFILE=/etc/sandbox-persistent.sh
+ENVFILE=${SBX_T3_ENVFILE:-/etc/sandbox-persistent.sh}
 ENV_LINE='export TUNNEL_TRANSPORT_PROTOCOL=http2'
-mkdir -p "$CONNECT/logs"
+LOGDIR=${SBX_T3_LOG_DIR:-$BASE/logs}
+mkdir -p "$LOGDIR"
 
 start_root() {
   # shellcheck disable=SC2024
-  sudo -n setsid nohup "$@" >> "$CONNECT/logs/root.log" 2>&1 < /dev/null &
+  sudo -n setsid nohup "$@" >> "$LOGDIR/root.log" 2>&1 < /dev/null &
 }
 
-if ! pgrep -f "python3 .*dns-shim\.py" >/dev/null 2>&1; then
+if ! pgrep -f "^python3 .*dns-shim\.py$" >/dev/null 2>&1; then
   start_root python3 "$CONNECT/dns-shim.py"
 fi
 
-if ! pgrep -f "python3 .*relay\.py" >/dev/null 2>&1; then
-  setsid nohup python3 "$CONNECT/relay.py" >> "$CONNECT/logs/relay.log" 2>&1 < /dev/null &
+if ! pgrep -f "^python3 .*relay\.py$" >/dev/null 2>&1; then
+  setsid nohup python3 "$CONNECT/relay.py" >> "$LOGDIR/relay.log" 2>&1 < /dev/null &
 fi
 
 add_rule() {
@@ -51,7 +52,7 @@ EOF
   chmod +x "$WRAP/cloudflared"
 fi
 
-rm -f "$CONNECT/root.log" "$CONNECT/relay.log"
+rm -f "$LOGDIR/root.log" "$LOGDIR/relay.log"
 rm -rf "$CONNECT/__pycache__"
 
 ENV_STATE=missing
@@ -66,8 +67,8 @@ if [ -n "$RUNNING" ] && tr '\0' '\n' < "/proc/$RUNNING/environ" 2>/dev/null | gr
 fi
 
 sleep 1
-printf 'dns-shim : %s process(es)\n' "$(pgrep -fc "python3 .*dns-shim\.py" 2>/dev/null || echo 0)"
-printf 'relay    : %s process(es)\n' "$(pgrep -fc "python3 .*relay\.py" 2>/dev/null || echo 0)"
+printf 'dns-shim : %s process(es)\n' "$(pgrep -fc "^python3 .*dns-shim\.py$" 2>/dev/null || echo 0)"
+printf 'relay    : %s process(es)\n' "$(pgrep -fc "^python3 .*relay\.py$" 2>/dev/null || echo 0)"
 printf 'rules    : %s nat rule(s) on 7844/53\n' "$(sudo -n iptables -t nat -S OUTPUT | grep -cE -- '--dport (7844|53)')"
 printf 'env      : %s (%s)\n' "$ENV_STATE" "$RUN_ENV"
 if [ -n "$WRAP" ] && grep -q TUNNEL_TRANSPORT_PROTOCOL "$WRAP/cloudflared" 2>/dev/null; then

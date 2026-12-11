@@ -31,3 +31,6 @@ jobs:
 
       - name: Install into a temporary prefix
         run: make install BIN_DIR="$RUNNER_TEMP/bin" && "$RUNNER_TEMP/bin/sbx-t3-remote" --help > /dev/null
+
+      - name: Install the sandbox half into a temporary prefix
+        run: make install-sandbox SANDBOX_PREFIX="$RUNNER_TEMP/sandbox" SANDBOX_BIN="$RUNNER_TEMP/bin" && "$RUNNER_TEMP/bin/sbx-t3-connect" --help > /dev/null

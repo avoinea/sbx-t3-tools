@@ -8,7 +8,7 @@ Two halves, one goal — reaching the sandbox from a phone or another machine:
 | Half | Runs on | What it does |
 |------|---------|--------------|
 | `bin/sbx-t3-remote` | your host | Exposes the sandbox's `t3 serve` over Tailscale Serve through an SSH local port forward |
-| `sandbox/` | inside the sandbox | *(planned)* makes T3 Connect's own tunnel work through the `sbx` egress proxy, opt-in per sandbox |
+| `sandbox/` | inside the sandbox | Makes T3 Connect's own cloudflared tunnel work through the `sbx` egress proxy, opt-in per sandbox |
 
 Use the first when you want the sandbox reachable **inside your tailnet** and nothing more. The
 second publishes the sandbox server through T3's cloud, which is a different trade-off — see
@@ -138,6 +138,92 @@ sbx-t3-remote stop --https-port 8443
      **Host** field and leave the manual pairing code field empty (this avoids formatting
      mismatches on manual hyphenated codes).
 
+## `sbx-t3-connect`
+
+T3 Connect is the second way to reach the sandbox: instead of a tunnel you own, T3's managed
+cloudflared tunnel publishes the server through T3's cloud. Inside a Docker Sandbox it does not
+work out of the box — cloudflared honours neither `HTTPS_PROXY` nor the sandbox resolver, and
+QUIC/UDP egress is blocked — so this tool supplies three pieces and asks for the egress it needs:
+
+1. `dns-shim.py` (root, `127.0.0.1:53`) answers `_v2-origintunneld._tcp.argotunnel.com` with the
+   Cloudflare edge hostnames and forwards every other query to the upstreams in
+   `/etc/resolv.conf`.
+2. `relay.py` listens on `127.0.0.1:3129` and opens `CONNECT region1.v2.argotunnel.com:7844`
+   (falling back to `region2`) through the sandbox proxy.
+3. iptables redirects port `7844` to the relay and DNS from non-root users to the shim, and
+   `TUNNEL_TRANSPORT_PROTOCOL=http2` is exported through `/etc/sandbox-persistent.sh` because
+   QUIC over UDP is blocked.
+
+Nothing runs until you ask for it. `enable` is the only command that changes the sandbox.
+
+### Commands
+
+```sh
+sbx-t3-connect enable [--no-wait]   # approvals → helpers → t3 connect link
+sbx-t3-connect status               # processes, nat rules, env, wrapper + t3 connect status
+sbx-t3-connect disable              # unlink, stop, remove rules/env, restore cloudflared
+```
+
+- `enable` prints the egress hosts, fires a request at each so `sbx` raises the approval prompt,
+  runs the setup, and links the environment. It does **not** restart `t3 serve`: that server belongs
+  to T3 Desktop's `ssh-launch`, so restarting it from the CLI is a race. Restart T3 yourself once
+  the helpers are up, wait about a minute, then check `status`.
+- `status` exits 0 only when all four pieces are in place, so it is safe to use in scripts.
+- `disable` unlinks the environment (any phone session drops immediately), deletes the nat rules
+  it added, stops the helpers, removes the http2 export and puts the managed `cloudflared` back.
+  The `sbx` network grants stay: remove them on the host with `sbx policy ls` and
+  `sbx policy rm network --id <id>`.
+
+### Install
+
+Already part of the images built from
+[`sbx-ollama-pi`](https://github.com/avoinea/sbx-ollama-pi) and
+[`sbx-gemini-agy`](https://github.com/avoinea/sbx-gemini-agy) at `/opt/t3-connect`, linked as
+`/usr/local/bin/sbx-t3-connect`. For any other sandbox, run the installer there:
+
+```sh
+sh sandbox/install.sh                     # /opt/t3-connect + /usr/local/bin
+sh sandbox/install.sh --prefix ~/.t3-connect --bin ~/.local/bin
+```
+
+### Why the tunnel needs approvals
+
+```text
+clerk.t3.codes:443        device authorization
+relay.t3.codes:443        environment link
+region1.v2.argotunnel.com:7844
+region2.v2.argotunnel.com:7844
+h2.cftunnel.com:7844      no DNS record: only the TLS SNI can be approved
+github.com:443, release-assets.githubusercontent.com:443
+                          only while T3 downloads cloudflared
+```
+
+`h2.cftunnel.com` has no DNS record, so the `curl` that raises the prompts cannot reach it; its
+approval appears when cloudflared first dials it. Approve what the TUI lists and re-run `enable`
+if the first pass ends up short.
+
+### When it stops working
+
+- **Recreation loses the state**: `/home/agent/.t3` is on the container overlay. A restart keeps
+  it, `sbx rm` does not. After a recreation run `enable`, then `t3 connect link --headless` once the
+  helpers are up, then restart T3.
+- **`removed from T3 Connect` or `pending server startup`**: the link was invalidated while the
+  tunnel was down. Run `enable` again and restart T3 **without** stopping the helpers.
+- **Reachability 403 or timeout**: the sandbox proxy is blocking the server's own probe to the
+  tunnel hostname. The phone connects outside the proxy, so the tunnel can still work — approve the
+  public hostname when `sbx` lists it, or restart T3 after restoring the helpers.
+- **After a container restart without recreation**: the nat rules are gone. `status` says so; run
+  `enable` again, and restart T3 only if the link reports a problem.
+
+### Pausing it
+
+```sh
+sbx-t3-connect disable   # full revert, keeps the stored T3 authorization
+sbx-t3-connect enable    # bring it back, then restart T3
+```
+
+`t3 connect logout` clears the authorization instead — do not use it for a temporary pause.
+
 ## Security notes
 
 - Tailscale Serve exposes the configured HTTPS port to devices on your tailnet that are allowed by
@@ -157,6 +243,10 @@ t3 auth pairing revoke <token-id> --base-dir ~/.t3
 
 - The sandbox's own network policy is untouched. Whatever the agent inside the sandbox can reach
   stays exactly as before.
+- The two halves are **not** equivalent. `sbx-t3-remote` stays inside your tailnet. `sbx-t3-connect`
+  publishes the sandbox server through T3's cloud, reachable from anywhere while the environment is
+  linked, guarded by a pairing token. On a sandbox holding credentials, prefer the former, or run
+  `sbx-t3-connect disable` when you stop for the day.
 
 ## Troubleshooting
 
@@ -176,8 +266,8 @@ t3 auth pairing revoke <token-id> --base-dir ~/.t3
 ## Development
 
 ```sh
-make test    # mock end-to-end suite: stubs tailscale and ssh, no real tunnel
-make lint    # bash -n + shellcheck
+make test    # mock end-to-end suites: stubs tailscale, ssh, sudo, iptables, pgrep, t3
+make lint    # py_compile, bash -n, shellcheck
 ```
 
 ## License

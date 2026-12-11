@@ -1,19 +1,30 @@
 SHELL := /bin/sh
 BIN_DIR ?= $(HOME)/.local/bin
+SANDBOX_PREFIX ?= /opt/t3-connect
+SANDBOX_BIN ?= /usr/local/bin
 
-.PHONY: all test test-remote lint install uninstall
+SHELL_FILES := bin/sbx-t3-remote tests/test-sbx-t3-remote.sh sandbox/sbx-t3-connect sandbox/setup.sh sandbox/install.sh tests/test-sbx-t3-connect.sh
+
+.PHONY: all test test-remote test-sandbox lint compile install uninstall install-sandbox
 
 all: lint test
 
-test: test-remote
+test: test-remote test-sandbox
 
 test-remote:
 	@tests/test-sbx-t3-remote.sh
 
-lint:
-	@for f in bin/sbx-t3-remote tests/test-sbx-t3-remote.sh; do bash -n "$$f"; done
+test-sandbox:
+	@tests/test-sbx-t3-connect.sh
+
+compile:
+	@python3 -m py_compile sandbox/dns-shim.py sandbox/relay.py
+	@rm -rf sandbox/__pycache__
+
+lint: compile
+	@for f in $(SHELL_FILES); do bash -n "$$f"; done
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck bin/sbx-t3-remote tests/test-sbx-t3-remote.sh; \
+		shellcheck -S warning $(SHELL_FILES); \
 	else \
 		echo "shellcheck not installed; syntax check only"; \
 	fi
@@ -25,3 +36,6 @@ install:
 
 uninstall:
 	@rm -f "$(BIN_DIR)/sbx-t3-remote"
+
+install-sandbox:
+	@sh sandbox/install.sh --prefix "$(SANDBOX_PREFIX)" --bin "$(SANDBOX_BIN)"

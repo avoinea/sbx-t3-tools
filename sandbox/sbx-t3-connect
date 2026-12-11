@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Opt-in T3 Connect inside a Docker Sandbox: grant the tunnel its egress, bridge
+# the tunnel through the sandbox HTTP proxy, and link the sandbox to your T3
+# account.
+#
+# Nothing is active until `enable` runs. It starts two helper processes, adds
+# three nat rules and appends one export to /etc/sandbox-persistent.sh;
+# `disable` takes all of it back.
+set -euo pipefail
+
+# shellcheck disable=SC1007
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+BASE=${T3CODE_HOME:-$HOME/.t3}
+ENVFILE=${SBX_T3_ENVFILE:-/etc/sandbox-persistent.sh}
+ENV_LINE='export TUNNEL_TRANSPORT_PROTOCOL=http2'
+TUNNEL_HOSTS="clerk.t3.codes:443 relay.t3.codes:443 region1.v2.argotunnel.com:7844 region2.v2.argotunnel.com:7844 h2.cftunnel.com:7844"
+BOOTSTRAP_HOSTS="github.com:443 release-assets.githubusercontent.com:443"
+WAIT=1
+
+# Print the CLI help.
+usage() {
+  cat <<'EOF'
+Usage: sbx-t3-connect <command> [options]
+
+Commands:
+  enable            Grant the tunnel egress, start the DNS shim and the 7844
+                    relay, and link this sandbox to your T3 account.
+                    Options: --no-wait  do not pause for the approvals
+  status            Show the local state and `t3 connect status`.
+                    Exit 0 when enabled and healthy, 1 when inactive or partial.
+  disable           Unlink the environment, stop the helpers, remove the nat
+                    rules and the http2 export, restore the managed cloudflared.
+
+Why this exists: T3 Connect uses a managed cloudflared tunnel. cloudflared
+honours neither HTTPS_PROXY nor the sandbox resolver, and QUIC/UDP egress is
+blocked, so the tunnel needs a local DNS answer for the Cloudflare edge SRV
+record, a TCP relay in front of the egress proxy, and HTTP/2 as the transport.
+
+sbx approvals this needs (approve them in the TUI when they appear):
+  clerk.t3.codes:443
+  relay.t3.codes:443
+  region1.v2.argotunnel.com:7844
+  region2.v2.argotunnel.com:7844
+  h2.cftunnel.com:7844   (no DNS record: only the TLS SNI can be approved)
+  github.com:443 and release-assets.githubusercontent.com:443
+                         (only while T3 downloads cloudflared)
+
+After `enable`, restart T3 without stopping the helpers, wait about a minute,
+then run `sbx-t3-connect status`.
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+# Locate the t3 CLI, either on PATH or in the runtime T3 installed.
+find_t3() {
+  if command -v t3 >/dev/null 2>&1; then
+    command -v t3
+    return
+  fi
+  ls "$BASE"/runtime/versions/*/t3 2>/dev/null | sort -V | tail -1
+}
+
+process_count() {
+  pgrep -fc "$1" 2>/dev/null || true
+}
+
+# Count the nat rules this tool owns; other 7844 or 53 rules are counted too,
+# which is why three rules is the floor, not the exact expectation.
+rule_count() {
+  sudo -n iptables -t nat -S OUTPUT 2>/dev/null | grep -cE -- '--dport (7844|53)' || true
+}
+
+env_state() {
+  if [ -f "$ENVFILE" ] && grep -qxF "$ENV_LINE" "$ENVFILE" 2>/dev/null; then
+    printf 'present'
+  else
+    printf 'missing'
+  fi
+}
+
+# Report the http2 wrapper around the managed cloudflared T3 installed.
+wrapper_dir() {
+  ls -d "$BASE"/tools/cloudflared/*/* 2>/dev/null | sort -V | tail -1 || true
+}
+
+wrapper_state() {
+  local dir
+  dir=$(wrapper_dir)
+  if [ -n "$dir" ] && grep -q TUNNEL_TRANSPORT_PROTOCOL "$dir/cloudflared" 2>/dev/null; then
+    printf 'http2'
+  else
+    printf 'none'
+  fi
+}
+
+server_env() {
+  local pid
+  pid=$(pgrep -f "t3 serve --host 127.0.0.1 --port 3773" | head -1 || true)
+  if [ -z "$pid" ]; then
+    printf 'not running'
+    return
+  fi
+  if grep -qxF 'TUNNEL_TRANSPORT_PROTOCOL=http2' < <(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null); then
+    printf 'inherited'
+  else
+    printf 'restart required'
+  fi
+}
+
+# Exit 0 when every runtime piece of the workaround is in place.
+healthy() {
+  [ "$(process_count "python3 .*dns-shim\.py")" -ge 1 ] || return 1
+  [ "$(process_count "python3 .*relay\.py")" -ge 1 ] || return 1
+  [ "$(rule_count)" -ge 3 ] || return 1
+  [ "$(env_state)" = present ] || return 1
+}
+
+# Mention an old workspace copy once instead of silently ignoring it.
+legacy_note() {
+  if [ -L "$BASE/connect" ] && [ "$(readlink "$BASE/connect")" != "$HERE" ]; then
+    printf 'note     : %s points at %s, ignored in favour of %s\n' \
+      "$BASE/connect" "$(readlink "$BASE/connect")" "$HERE"
+  fi
+}
+
+print_state() {
+  printf 'dns-shim : %s process(es)\n' "$(process_count "python3 .*dns-shim\.py")"
+  printf 'relay    : %s process(es)\n' "$(process_count "python3 .*relay\.py")"
+  printf 'rules    : %s nat rule(s) on 7844/53\n' "$(rule_count)"
+  printf 'env      : %s (%s)\n' "$(env_state)" "$(server_env)"
+  printf 'wrapper  : %s\n' "$(wrapper_state)"
+  legacy_note
+}
+
+cmd_status() {
+  local t3
+  print_state
+  t3=$(find_t3)
+  if [ -z "$t3" ]; then
+    printf '\nt3 CLI not found; cannot report the cloud link.\n'
+    healthy && return 0
+    return 1
+  fi
+  printf '\n'
+  "$t3" connect status --base-dir "$BASE" 2>&1 || true
+  if healthy; then
+    return 0
+  fi
+  printf '\nInactive or partial: run `sbx-t3-connect enable` and restart T3.\n'
+  return 1
+}
+
+trigger_approvals() {
+  local host
+  for host in $TUNNEL_HOSTS $BOOTSTRAP_HOSTS; do
+    curl -sS --max-time 5 "https://$host/" >/dev/null 2>&1 || true
+  done
+}
+
+cmd_enable() {
+  local t3 host
+  printf 'T3 Connect publishes this sandbox through the T3 cloud: the server becomes\n'
+  printf 'reachable from outside your network while it is linked, guarded by a pairing\n'
+  printf 'token. Run `sbx-t3-connect disable` to unlink it. The sandbox network policy\n'
+  printf 'is unchanged by this command.\n\n'
+
+  legacy_note
+
+  if healthy; then
+    printf 'Already enabled; re-applying the runtime pieces.\n'
+  fi
+
+  printf 'Triggering sbx approvals for:\n'
+  for host in $TUNNEL_HOSTS $BOOTSTRAP_HOSTS; do
+    printf '  %s\n' "$host"
+  done
+  trigger_approvals
+  printf '\nApprove these hosts in the host sbx TUI (`sbx policy approval ls`).\n'
+  if [ "$WAIT" -eq 1 ] && [ -t 0 ]; then
+    printf 'Press Enter after approving... '
+    read -r _ || true
+  fi
+
+  sh "$HERE/setup.sh"
+
+  t3=$(find_t3)
+  if [ -z "$t3" ]; then
+    die "t3 CLI not found; start T3 Code once so it installs its runtime, then re-run"
+  fi
+
+  printf '\nLinking this environment. Approve the URL on the phone if T3 prints one.\n'
+  printf 'y\n' | "$t3" connect link --base-dir "$BASE" --headless
+
+  printf '\nNext: restart T3 WITHOUT stopping the helpers, wait about a minute, then run:\n'
+  printf '  sbx-t3-connect status\n'
+  printf 'If the link is pending or removed, run `sbx-t3-connect enable --no-wait` again and restart.\n'
+}
+
+# Delete one nat rule, but only if this tool added it.
+delete_rule() {
+  if sudo -n iptables -t nat -C OUTPUT "$@" 2>/dev/null; then
+    sudo -n iptables -t nat -D OUTPUT "$@" 2>/dev/null || true
+  fi
+}
+
+remove_env_line() {
+  local tmp
+  [ -f "$ENVFILE" ] || return 0
+  grep -qxF "$ENV_LINE" "$ENVFILE" 2>/dev/null || return 0
+  tmp=$(mktemp)
+  grep -vxF "$ENV_LINE" "$ENVFILE" > "$tmp" || true
+  if [ -w "$ENVFILE" ]; then
+    cat "$tmp" > "$ENVFILE"
+  else
+    sudo -n tee "$ENVFILE" < "$tmp" > /dev/null
+  fi
+  rm -f "$tmp"
+}
+
+restore_wrapper() {
+  local dir
+  dir=$(wrapper_dir)
+  [ -n "$dir" ] || return 0
+  [ "$(wrapper_state)" = http2 ] || return 0
+  [ -x "$dir/cloudflared.real" ] || return 0
+  mv -f "$dir/cloudflared.real" "$dir/cloudflared"
+}
+
+cmd_disable() {
+  local t3
+  printf 'Unlinking this environment: any phone session using T3 Connect drops now.\n'
+
+  t3=$(find_t3)
+  if [ -n "$t3" ]; then
+    "$t3" connect unlink --base-dir "$BASE" 2>/dev/null || true
+  fi
+
+  delete_rule -p tcp --dport 7844 -j REDIRECT --to-ports 3129
+  delete_rule -p udp --dport 53 -m owner ! --uid-owner 0 -j REDIRECT --to-ports 53
+  delete_rule -p tcp --dport 53 -m owner ! --uid-owner 0 -j REDIRECT --to-ports 53
+
+  sudo -n pkill -f "python3 .*dns-shim\.py" 2>/dev/null || true
+  pkill -f "python3 .*relay\.py" 2>/dev/null || true
+
+  restore_wrapper
+  remove_env_line
+
+  printf '\n'
+  print_state
+  printf '\nThe sbx network grants stay in place; remove them on the host with\n'
+  printf '`sbx policy ls`, then `sbx policy rm network --id <id>`.\n'
+}
+
+reject_extra_args() {
+  if [ $# -eq 0 ]; then
+    return 0
+  fi
+  printf 'unknown option: %s\n' "$1" >&2
+  usage
+  exit 2
+}
+
+main() {
+  local command=${1:-}
+  if [ $# -gt 0 ]; then
+    shift
+  fi
+  case "$command" in
+    enable|-e)
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --no-wait) WAIT=0 ;;
+          -h|--help) usage; exit 0 ;;
+          *) reject_extra_args "$@" ;;
+        esac
+        shift
+      done
+      cmd_enable
+      ;;
+    status|-s)
+      reject_extra_args "$@"
+      cmd_status
+      ;;
+    disable|-d)
+      reject_extra_args "$@"
+      cmd_disable
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    "")
+      usage
+      exit 2
+      ;;
+    *)
+      printf 'unknown command: %s\n' "$command" >&2
+      usage
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
